@@ -337,6 +337,7 @@ func Test_AnswersAsARoute(t *testing.T) {
 		"stream":  {func(c fiber.Ctx) error { return c.SendStream(strings.NewReader("refused")) }, pass},
 		"session": {combine.All(session.New(), refuse("no user")), pass},
 		"refusal": {refuse("first"), refuse("last")},
+		"mistake": {refuse("first"), func(c fiber.Ctx) error { return c.Format(fiber.ResFmt{MediaType: "text/html"}) }},
 		"error": {combine.All(pass, func(c fiber.Ctx) error {
 			return c.App().ErrorHandler(c, c.Next()) // as middleware/logger does
 		}, returns(fiber.ErrForbidden)), returns(fiber.ErrBadGateway)},
@@ -440,6 +441,7 @@ func Test_Any_ClosesLocals(t *testing.T) {
 	t.Parallel()
 	var closed []string
 	logs := func(names ...string) closer { return func() { closed = append(closed, names...) } }
+	shared := logs("shared") // one that every method stores
 	// store returns a method that stores closers in place of another one and of a string, and under two new keys, nil
 	// and key. The latter cannot be looked up again, so that closer stays on the request. The method answers with a
 	// stream that stores one more closer when it is closed.
@@ -448,6 +450,7 @@ func Test_Any_ClosesLocals(t *testing.T) {
 			c.SetContext(context.WithValue(c.Context(), ctxKey{}, name))
 			c.Locals("state", name)
 			c.Locals("closer", logs(name, "outer"))
+			c.Locals("shared", shared)
 			for _, key := range []any{"string", nil, key} {
 				c.RequestCtx().SetUserValue(key, logs(fmt.Sprint(name, " ", key)))
 			}
@@ -466,7 +469,11 @@ func Test_Any_ClosesLocals(t *testing.T) {
 		return c.Next()
 	})
 	app.Get("/passes", combine.Any(
-		combine.Any(store("a", []int{1}, nil), store("b", [1]any{[]int{1}}, nil)), store("c", math.NaN(), nil), pass,
+		combine.Any(store("a", []int{1}, nil), store("b", [1]any{[]int{1}}, nil)), store("c", math.NaN(), nil),
+		then(func(c fiber.Ctx) error {
+			c.Locals("shared", shared)
+			return nil
+		}),
 	), func(c fiber.Ctx) error {
 		require.Empty(t, closed, "closed while the request goes on")
 		other, _ := fiber.CopyCtx(c).Ctx()
@@ -486,13 +493,13 @@ func Test_Any_ClosesLocals(t *testing.T) {
 	apptest.ExpectBody(t, app, "/passes", fiber.StatusOK, "granted")
 	require.ElementsMatch(t, []string{
 		"outer", "a string", "a <nil>", "a [1]", "a late", "b string", "b <nil>", "b [[1]]", "b late",
-		"c string", "c <nil>", "c NaN", "c late",
+		"c string", "c <nil>", "c NaN", "c late", "shared",
 	}, closed)
 	closed = nil
 	apptest.Expect(t, app, "/fails", fiber.StatusBadGateway)
 	require.ElementsMatch(t, []string{
 		"failed", "outer", "failed string", "failed <nil>", "failed [1]", "failed late",
-		"last string", "last <nil>", "last NaN", "last late",
+		"last string", "last <nil>", "last NaN", "last late", "shared",
 	}, closed)
 }
 

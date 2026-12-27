@@ -216,8 +216,9 @@ type removedKey struct{}
 // CombineKeeps leaves the values where they are when an outer group undoes a refusal too, so they have a single owner.
 func (removedKey) CombineKeeps() {}
 
-// removed holds the values that restore removed from the request.
+// removed holds the values that restore removed from the request, each one once.
 type removed struct {
+	fctx   *fasthttp.RequestCtx
 	values []io.Closer
 }
 
@@ -226,14 +227,22 @@ type removed struct {
 func closeLater(fctx *fasthttp.RequestCtx, value io.Closer) {
 	r, ok := fctx.UserValue(removedKey{}).(*removed)
 	if !ok {
-		r = new(removed)
+		r = &removed{fctx: fctx}
 		fctx.SetUserValue(removedKey{}, r)
 	}
+	r.drop(value)
 	r.values = append(r.values, value)
 }
 
-// Close closes the values. fasthttp calls it when it resets the request.
+// drop takes value out again if it is there.
+func (r *removed) drop(value any) {
+	r.values = slices.DeleteFunc(r.values, func(other io.Closer) bool { return contextvalue.Same(other, value) })
+}
+
+// Close closes the values, except for the ones that a later handler stored again. fasthttp closes those itself. It
+// calls Close when it resets the request.
 func (r *removed) Close() error {
+	r.fctx.VisitUserValuesAll(func(_, value any) { r.drop(value) })
 	var err error
 	for _, value := range r.values {
 		err = errors.Join(err, value.Close())
