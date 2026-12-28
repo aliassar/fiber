@@ -10,9 +10,9 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 )
 
 // allRun is a run of All for a request, and the context that its handlers get.
@@ -97,7 +97,7 @@ func (r *anyRun) settled() bool {
 		return true
 	}
 	// The connection was closed or taken over, or a timeout answers.
-	return unsent.Is(r.RequestCtx()) || r.timedOut()
+	return answer.Of(false, r.RequestCtx()).Unsent() || r.timedOut()
 }
 
 // refusals is what Any knows about the handlers that refused a request. No handler can get hold of it, so it goes back

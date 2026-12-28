@@ -23,13 +23,14 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/handlergroup"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
@@ -324,7 +325,7 @@ func Test_AnswersAsARoute(t *testing.T) {
 		c.Append("X-Trace", fmt.Sprint(resp.StatusCode(), resp.ImmediateHeaderFlush, c.Locals("value"), value))
 		return c.Redirect().To("/")
 	}
-	answer := func(app *fiber.App, path string) []any {
+	answerOf := func(app *fiber.App, path string) []any {
 		resp := apptest.Do(t, app, path)
 		resp.Header.Del(fiber.HeaderDate)
 		return []any{resp.StatusCode, resp.Header, apptest.Body(t, resp)}
@@ -359,7 +360,7 @@ func Test_AnswersAsARoute(t *testing.T) {
 			// This one is on the same path, and would answer an error if the context lost track of the route.
 			app.Use("/", fiber.New(fiber.Config{ErrorHandler: func(fiber.Ctx, error) error { return nil }}))
 			for _, path := range []string{"/0", "/1"} {
-				require.Equal(t, answer(app, path), answer(app, "/group"+path), name)
+				require.Equal(t, answerOf(app, path), answerOf(app, "/group"+path), name)
 			}
 		}
 	}
@@ -595,14 +596,14 @@ func Test_Ends(t *testing.T) {
 			return c.SendString(body)
 		}
 	}
-	var answer wiretarget.TimeoutAnswer
-	answer.Mu.Lock() // as timeout.New does while it answers
+	var front wiretarget.TimeoutAnswer
+	front.Mu.Lock() // as timeout.New does while it answers
 	for want, method := range map[string]fiber.Handler{
 		"hijacked": marks("hijacked", func(fctx *fasthttp.RequestCtx) { fctx.Hijack(func(net.Conn) {}) }),
-		"dropped":  marks("dropped", unsent.Mark), // c.Drop() without closing the connection
+		"dropped":  marks("dropped", answer.MarkDropped), // c.Drop() without closing the connection
 		"late":     marks("", func(fctx *fasthttp.RequestCtx) { fctx.TimeoutError("late") }),
 		"answering": marks("answering", func(fctx *fasthttp.RequestCtx) {
-			fctx.SetUserValue(wiretarget.TimeoutAnswerKey, &answer)
+			fctx.SetUserValue(wiretarget.TimeoutAnswerKey, &front)
 		}),
 		"ended":  func(c fiber.Ctx) error { return errors.Join(c.SendString("ended"), c.End()) },
 		"closed": func(c fiber.Ctx) error { return errors.Join(c.SendString("closed"), c.Res().End()) },
@@ -718,6 +719,13 @@ func Test_GivenUp(t *testing.T) {
 	})
 	require.Equal(t, "late", apptest.Body(t, apptest.Do(t, app, "/")))
 	require.True(t, reached)
+}
+
+// The answer of a handler behind the group that ran into a deadline is left alone.
+func Test_Timeout(t *testing.T) {
+	t.Parallel()
+	group := combine.Any(refuse("first"), combine.All(pass))
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return group }})
 }
 
 func Test_Constructors(t *testing.T) {
