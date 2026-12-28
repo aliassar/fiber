@@ -506,7 +506,8 @@ func Test_Any_ClosesLocals(t *testing.T) {
 		c.Locals("state", "outer")
 		c.Locals("string", "outer")
 		err := c.Next()
-		c.RequestCtx().RemoveUserValue(factKey{}) // fasthttp puts the last value in its place, and closes that one first
+		// fasthttp moves the last value to the place of the one that is removed, so it closes that one first.
+		c.RequestCtx().RemoveUserValue(factKey{})
 		return err
 	})
 	app.Get("/passes", combine.Any(
