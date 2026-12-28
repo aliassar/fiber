@@ -24,13 +24,16 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/precondition"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -293,6 +296,10 @@ func leftToETag(c fiber.Ctx, canonical bool, body []byte) bool {
 func New(config ...Config) fiber.Handler {
 	// Set default config
 	cfg := configDefault(config...)
+	storable := requesthold.Everything
+	if cfg.MaxBytes > 0 {
+		storable = requesthold.Whole(min(cfg.MaxBytes, math.MaxInt))
+	}
 
 	type evictionCandidate struct {
 		key      string
@@ -509,7 +516,7 @@ func New(config ...Config) fiber.Handler {
 	}
 
 	// Return new handler
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Every field line, like the hash below: an empty first Authorization line
 		// would otherwise read as anonymous. canonical is app config, fixed for the
 		// life of the handler, so read it once.
@@ -1204,8 +1211,13 @@ func New(config ...Config) fiber.Handler {
 		// it (RFC 9110 section 7.6.1) while the key and Vary hold it as sent.
 		if connectionWithholdsHeader(&c.Request().Header, canonical) {
 			releaseEntry()
+			run := wiretarget.TimeoutRunOf(c.RequestCtx())
 			if err := c.Next(); err != nil {
 				return err
+			}
+			// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+			if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+				return nil
 			}
 			// Set after the handler: proxy replaces the response headers with the upstream's.
 			c.Set(cfg.CacheHeader, cacheUnreachable)
@@ -1334,7 +1346,9 @@ func New(config ...Config) fiber.Handler {
 			upstream = storableFieldLines(&c.Response().Header)
 		}
 
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Continue stack, return err to Fiber if exist
+		storable.Ask(c.RequestCtx()) // a larger response is not stored, and need not be in memory
 		if err := c.Next(); err != nil {
 			// A handler that returns the refusal (fiber.ErrUnauthorized) writes no status.
 			if scope.entry && errorRefusesCredential(err) {
@@ -1346,6 +1360,13 @@ func New(config ...Config) fiber.Handler {
 			}
 			releaseEntry()
 			return err
+		}
+
+		// Its response is unfinished, also when a middleware in between answered the error.
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+			releaseEntry()
+			return nil
 		}
 
 		if cfg.accounting != nil {
@@ -1490,7 +1511,7 @@ func New(config ...Config) fiber.Handler {
 		// that delivers other than it declares is passed on unstored.
 		if c.Response().IsBodyStream() {
 			if length := c.Response().Header.ContentLength(); length < 0 || (cfg.MaxBytes > 0 && uint(length) > cfg.MaxBytes) ||
-				!sizedstream.Read(c.Response(), length) {
+				!sizedstream.Read(c.RequestCtx(), length) {
 				markUnreachable()
 				return nil
 			}
@@ -2048,5 +2069,5 @@ func New(config ...Config) fiber.Handler {
 
 		// Finish response
 		return nil
-	}
+	}, &handlerinfo.Info{Header: cfg.CacheHeader})
 }

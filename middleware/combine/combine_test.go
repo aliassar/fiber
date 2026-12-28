@@ -496,10 +496,18 @@ func Test_Any_ClosesLocals(t *testing.T) {
 	}
 	app := customApp(new(int), pointer)
 	app.Use(func(c fiber.Ctx) error {
+		first := any(factKey{})
+		if c.Path() == "/fails" {
+			first = []string{"first"} // a key that cannot be looked up
+		}
+		c.RequestCtx().ResetUserValues() // Fiber stores one too if a test uses a timeout
+		c.RequestCtx().SetUserValue(first, "outer")
 		c.Locals("closer", logs("outer"))
 		c.Locals("state", "outer")
 		c.Locals("string", "outer")
-		return c.Next()
+		err := c.Next()
+		c.RequestCtx().RemoveUserValue(factKey{}) // fasthttp puts the last value in its place, and closes that one first
+		return err
 	})
 	app.Get("/passes", combine.Any(
 		combine.Any(store("a", []int{1}, nil), store("b", [1]any{[]int{1}}, nil)), store("c", math.NaN(), nil),
@@ -509,6 +517,7 @@ func Test_Any_ClosesLocals(t *testing.T) {
 		}),
 	), func(c fiber.Ctx) error {
 		require.Empty(t, closed, "closed while the request goes on")
+		require.Equal(t, "outer", c.Locals(factKey{}))
 		other, _ := fiber.CopyCtx(c).Ctx()
 		other.RequestCtx().VisitUserValuesAll(func(_, value any) {
 			require.NotContains(t, fmt.Sprintf("%T", value), "combine.", "a copy may outlive the request")
@@ -536,6 +545,11 @@ func Test_Any_ClosesLocals(t *testing.T) {
 	}, closed)
 }
 
+// factKey is the key of a value that a group leaves alone.
+type factKey struct{}
+
+func (factKey) CombineKeeps() {}
+
 // Some values are still true after the method that stored them refused the request.
 func Test_Any_KeepsFacts(t *testing.T) {
 	t.Parallel()
@@ -555,6 +569,7 @@ func Test_Any_KeepsFacts(t *testing.T) {
 		defer close(seen)
 		require.True(t, filestream.WriterStarted(c.RequestCtx()))
 		require.True(t, requesthold.Pending(c.RequestCtx()))
+		require.True(t, requesthold.Handed(c.RequestCtx()))
 		require.Equal(t, received, fieldname.Received(c.Request()))
 		require.NotNil(t, bodystream.ReadStream(c.Request()))
 		return grant(c)
@@ -579,14 +594,14 @@ func Test_Ends(t *testing.T) {
 			return c.SendString(body)
 		}
 	}
-	var answering sync.Mutex
-	answering.Lock() // as timeout.New does while it answers
+	var answer wiretarget.TimeoutAnswer
+	answer.Mu.Lock() // as timeout.New does while it answers
 	for want, method := range map[string]fiber.Handler{
 		"hijacked": marks("hijacked", func(fctx *fasthttp.RequestCtx) { fctx.Hijack(func(net.Conn) {}) }),
 		"dropped":  marks("dropped", unsent.Mark), // c.Drop() without closing the connection
 		"late":     marks("", func(fctx *fasthttp.RequestCtx) { fctx.TimeoutError("late") }),
 		"answering": marks("answering", func(fctx *fasthttp.RequestCtx) {
-			fctx.SetUserValue(wiretarget.TimeoutAnswerKey, &answering)
+			fctx.SetUserValue(wiretarget.TimeoutAnswerKey, &answer)
 		}),
 		"ended":  func(c fiber.Ctx) error { return errors.Join(c.SendString("ended"), c.End()) },
 		"closed": func(c fiber.Ctx) error { return errors.Join(c.SendString("closed"), c.Res().End()) },

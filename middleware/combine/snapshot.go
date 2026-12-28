@@ -238,10 +238,26 @@ func closeLater(fctx *fasthttp.RequestCtx, value io.Closer) {
 	r, ok := fctx.UserValue(removedKey{}).(*removed)
 	if !ok {
 		r = &removed{fctx: fctx}
-		fctx.SetUserValue(removedKey{}, r)
+		r.store()
 	}
 	r.drop(value)
 	r.values = append(r.values, value)
+}
+
+// store puts r on the request, in front of the other user values. fasthttp closes them in order and clears each one after
+// that, so Close would not see that a value in front of r was closed already.
+func (r *removed) store() {
+	var first *local
+	r.fctx.VisitUserValuesAll(func(key, value any) {
+		if first == nil {
+			first = &local{key: key, value: value}
+		}
+	})
+	r.fctx.SetUserValue(removedKey{}, r)
+	if first != nil && contextvalue.IsKey(first.key) {
+		r.fctx.RemoveUserValue(first.key) // the last value, which is r, takes its place
+		r.fctx.SetUserValue(first.key, first.value)
+	}
 }
 
 // drop takes value out again if it is there.

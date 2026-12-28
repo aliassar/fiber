@@ -2,7 +2,6 @@ package combine
 
 import (
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3"
@@ -59,11 +58,11 @@ func (m *member) timedOut() bool {
 // timeoutAnswers reports whether fasthttp was given an answer to send in place of the response, as after a timeout.
 func timeoutAnswers(c fiber.Ctx) bool {
 	// A timeout.New in front answers on another goroutine, possibly right now, and holds this mutex while it does.
-	if mu, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*sync.Mutex); ok {
-		if !mu.TryLock() {
+	if answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer); ok {
+		if !answer.Mu.TryLock() {
 			return true
 		}
-		defer mu.Unlock()
+		defer answer.Mu.Unlock()
 	}
 	return c.RequestCtx().LastTimeoutErrorResponse() != nil
 }

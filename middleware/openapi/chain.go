@@ -5,13 +5,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/handlergroup"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -40,12 +40,17 @@ const (
 	kindHealthcheck
 	kindEarlyData
 	kindIPFilter
+	kindDeprecation
+	kindPaginate
 	// kindCustom is the kind of the first Config.Middleware entry, the next one of the second, and so on.
 	kindCustom
 )
 
 // maxCustomMiddleware is how many entries of Config.Middleware a middlewareSet can hold.
 const maxCustomMiddleware = 64 - int(kindCustom)
+
+// kindGroup is the kind of a combine.Any group. It is no kind of middleware, so a middlewareSet has no room for it.
+const kindGroup middlewareKind = 64
 
 // middlewareNames are the names Config.InferMiddleware receives, by kind.
 var middlewareNames = [...]string{
@@ -67,6 +72,8 @@ var middlewareNames = [...]string{
 	kindHealthcheck:  MiddlewareHealthcheck,
 	kindEarlyData:    MiddlewareEarlyData,
 	kindIPFilter:     MiddlewareIPFilter,
+	kindDeprecation:  MiddlewareDeprecation,
+	kindPaginate:     MiddlewarePaginate,
 }
 
 const authMiddleware middlewareSet = 1<<kindKeyAuth | 1<<kindBasicAuth | 1<<kindJWT
@@ -92,6 +99,8 @@ var fiberMiddlewareDirs = [...]struct {
 	{"healthcheck", kindHealthcheck},
 	{"earlydata", kindEarlyData},
 	{"ipfilter", kindIPFilter},
+	{"deprecation", kindDeprecation},
+	{"paginate", kindPaginate},
 }
 
 // contribMiddleware matches gofiber/contrib middleware by source path fragment (contrib/v3/jwt; the unversioned jwt is v2).
@@ -136,77 +145,27 @@ func (s middlewareSet) has(kind middlewareKind) bool { return s&(1<<kind) != 0 }
 func (s *middlewareSet) add(kind middlewareKind) { *s |= 1 << kind }
 
 // middlewareInFile reports which recognized middleware a source file belongs to, by file because an inlined New names its closure after the caller.
-func middlewareInFile(file string) middlewareSet {
-	var set middlewareSet
+func middlewareInFile(file string) (middlewareKind, bool) {
 	file = filepath.ToSlash(file)
 	for i, prefix := range fiberMiddlewarePrefixes() {
 		if strings.HasPrefix(file, prefix) {
-			set.add(fiberMiddlewareDirs[i].kind)
+			return fiberMiddlewareDirs[i].kind, true
 		}
 	}
 	for i := range contribMiddleware {
 		if strings.Contains(file, contribMiddleware[i].dir) {
-			set.add(contribMiddleware[i].kind)
+			return contribMiddleware[i].kind, true
 		}
 	}
-	return set
+	return 0, false
 }
 
-// middlewareChain is the recognized middleware on the way to a route's handler.
-type middlewareChain struct {
-	groups [][]middlewareChain // for each combine.Any group, the chain of each of its handlers
-	set    middlewareSet       // all of the middleware, including that in the groups
-	always middlewareSet       // the middleware that every request passes, whichever handler of a group lets it through
-}
-
-// join appends next to the chain.
-func (c *middlewareChain) join(next *middlewareChain) {
-	c.groups = append(c.groups, next.groups...)
-	c.set |= next.set
-	c.always |= next.always
-}
-
-// ways returns the ways to authenticate that get a request through the chain, each as the middleware of auth that the
-// request has to pass. There is one way without a combine.Any group, and one for each handler of a group. A handler
-// without any middleware of auth is left out, since the document cannot tell which requests it lets through.
-func (c *middlewareChain) ways(auth middlewareSet) []middlewareSet {
-	ways := []middlewareSet{c.always & auth}
-	for _, group := range c.groups {
-		var through []middlewareSet
-		for i := range group {
-			for _, way := range group[i].ways(auth) {
-				if way != 0 {
-					through = appendWay(through, way)
-				}
-			}
-		}
-		if len(through) == 0 {
-			continue
-		}
-		var both []middlewareSet
-		for _, way := range ways {
-			for _, next := range through {
-				both = appendWay(both, way|next)
-			}
-		}
-		ways = both
-	}
-	return ways
-}
-
-// appendWay appends way unless ways has it already. Each further group of a route would multiply the duplicates.
-func appendWay(ways []middlewareSet, way middlewareSet) []middlewareSet {
-	if slices.Contains(ways, way) {
-		return ways
-	}
-	return append(ways, way)
-}
-
-// handlerMiddleware reports the recognized middleware among handlers, including the handlers in a group of
-// middleware/combine. It recognizes Fiber's own by the file they were compiled from, and the ones of Config.Middleware
-// by the code of their constructor.
-func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) middlewareChain {
-	var chain middlewareChain
+// handlerMiddleware lists the recognized middleware among handlers, in order. Fiber's own middleware is recognized by
+// the file it was compiled from and comes with the settings that its constructor recorded. The middleware of
+// Config.Middleware is recognized by the code of its constructor. The handlers in a combine.All group are listed as if
+// they were on the route themselves, since every request passes them. A combine.Any group is one link.
+func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) []chainLink {
+	var links []chainLink
 	for _, handler := range handlers {
 		if handler == nil {
 			continue
@@ -218,37 +177,29 @@ func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareK
 		file, line := fn.FileLine(fn.Entry())
 		file = filepath.ToSlash(file)
 		if group, ok := groupOf(handler, file); ok {
-			chain.addGroup(group, custom)
+			if !group.Any {
+				links = append(links, handlerMiddleware(group.Handlers, custom)...)
+				continue
+			}
+			link := chainLink{kind: kindGroup}
+			for i := range group.Handlers {
+				link.ways = append(link.ways, handlerMiddleware(group.Handlers[i:i+1], custom))
+			}
+			links = append(links, link)
 			continue
 		}
-		var set middlewareSet
 		if kind, ok := custom[codeSite{file: file, line: line}]; ok {
-			set.add(kind)
-		} else if strings.Contains(fn.Name(), ".New") {
-			set = middlewareInFile(file)
+			links = append(links, chainLink{kind: kind})
+			continue
 		}
-		chain.set |= set
-		chain.always |= set
+		if !strings.Contains(fn.Name(), ".New") {
+			continue
+		}
+		if kind, ok := middlewareInFile(file); ok {
+			links = append(links, chainLink{kind: kind, info: handlerinfo.Of(handler)})
+		}
 	}
-	return chain
-}
-
-// addGroup appends a group of middleware/combine to the chain.
-func (c *middlewareChain) addGroup(group *handlergroup.Group, custom map[codeSite]middlewareKind) {
-	if !group.Any {
-		all := handlerMiddleware(group.Handlers, custom)
-		c.join(&all)
-		return
-	}
-	members := make([]middlewareChain, len(group.Handlers))
-	always := ^middlewareSet(0)
-	for i := range group.Handlers {
-		members[i] = handlerMiddleware(group.Handlers[i:i+1], custom)
-		c.set |= members[i].set
-		always &= members[i].always
-	}
-	c.always |= always
-	c.groups = append(c.groups, members)
+	return links
 }
 
 // groupOf returns the group of middleware/combine that handler is, going by the file it was compiled from. It returns
@@ -282,8 +233,10 @@ func siteOf(handler fiber.Handler) codeSite {
 type coveringMiddleware struct {
 	prefix  string
 	domain  string
-	learned []bindDoc // the binds LearnBindings learned for the Use route
-	chain   middlewareChain
+	params  []string      // the path parameters of the Use route
+	learned []bindDoc     // the binds learned for the Use route
+	reads   []learnedRead // the reads learned for the Use route
+	links   []chainLink
 }
 
 // covers reports whether the Use route this entry stands for sits in front of the route on the given host.
@@ -296,8 +249,19 @@ func coveringBinds(covering []coveringMiddleware, route *fiber.Route, equal segm
 	host, _ := effectiveHost(route.Domains())
 	var learned []bindDoc
 	for i := range covering {
-		if cover := &covering[i]; len(cover.learned) > 0 && cover.covers(route, host, equal) {
-			learned = append(learned, cover.learned...)
+		cover := &covering[i]
+		if len(cover.learned) == 0 || !cover.covers(route, host, equal) {
+			continue
+		}
+		var elsewhere []string
+		for _, name := range cover.params {
+			if paramSegment(cover.prefix, name) >= 0 && !sameParam(cover.prefix, route.Path, name) {
+				elsewhere = append(elsewhere, name)
+			}
+		}
+		for _, bind := range cover.learned {
+			bind.elsewhere = strings.Join(elsewhere, "/")
+			learned = append(learned, bind)
 		}
 	}
 	return learned
@@ -464,137 +428,30 @@ func literalSatisfies(constraint, literal string) bool {
 	}
 }
 
-func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) middlewareChain {
-	var chain middlewareChain
+// middlewareOn lists the recognized middleware that every request to a route passes through, outermost first: that of
+// the Use routes that cover it, then its own.
+func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) []chainLink {
+	var links []chainLink
 	host, _ := effectiveHost(route.Domains())
 	for i := range covering {
-		if cover := &covering[i]; cover.covers(route, host, policy.equal) {
-			chain.join(&cover.chain)
+		if cover := &covering[i]; len(cover.links) > 0 && cover.covers(route, host, policy.equal) {
+			links = append(links, cover.links...)
 		}
 	}
-	own := handlerMiddleware(route.InnerHandlers(), policy.custom)
-	chain.join(&own)
-	if policy.infer != nil && chain.set != 0 {
-		for kind := range middlewareKind(64) {
-			if !chain.set.has(kind) {
-				continue
-			}
-			if name := policy.middlewareName(kind); name != "" && !policy.infer(route, name) {
-				chain.set &^= 1 << kind
-			}
-		}
-	}
-	return chain
+	return append(links, handlerMiddleware(route.InnerHandlers(), policy.custom)...)
 }
 
-// securitySchemes collects the schemes recognized middleware asked for.
-type securitySchemes struct {
-	keyLookup *APIKeyLookup // where keyauth reads its key from; nil documents a bearer token
-	custom    map[string]any
-	docs      []MiddlewareDoc
-	bearer    bool
-	basic     bool
-	apiKey    bool
-	jwtOnly   bool
-}
-
-func newSecuritySchemes(cfg *Config) *securitySchemes {
-	return &securitySchemes{jwtOnly: true, keyLookup: cfg.KeyAuthLookup, docs: cfg.Middleware}
-}
-
-// keyAuthIsBearer reports whether the keyauth middleware is documented as a bearer token.
-func (s *securitySchemes) keyAuthIsBearer() bool { return s.keyLookup == nil }
-
-// requirements returns the requirement of each way through a route's middleware, without duplicates. It returns nil if
-// none of them asks for authentication.
-func (s *securitySchemes) requirements(ways []middlewareSet) []map[string][]string {
-	var requirements []map[string][]string
-	for _, way := range ways {
-		requirement := s.requirement(way)
-		known := func(other map[string][]string) bool { return maps.EqualFunc(other, requirement, slices.Equal) }
-		if requirement != nil && !slices.ContainsFunc(requirements, known) {
-			requirements = append(requirements, requirement)
+// documented returns set without the middleware that Config.InferMiddleware rejects for the route.
+func (p *routePolicy) documented(route *fiber.Route, set middlewareSet) middlewareSet {
+	if p.infer == nil {
+		return set
+	}
+	for kind := range middlewareKind(64) {
+		if name := p.middlewareName(kind); set.has(kind) && name != "" && !p.infer(route, name) {
+			set &^= 1 << kind
 		}
 	}
-	return requirements
-}
-
-func (s *securitySchemes) requirement(set middlewareSet) map[string][]string {
-	requirement := map[string][]string{}
-	if set.has(kindJWT) || (set.has(kindKeyAuth) && s.keyAuthIsBearer()) {
-		requirement[securitySchemeBearer] = []string{}
-	}
-	if set.has(kindKeyAuth) && !s.keyAuthIsBearer() {
-		requirement[securitySchemeAPIKey] = []string{}
-	}
-	if set.has(kindBasicAuth) {
-		requirement[securitySchemeBasic] = []string{}
-	}
-	for i := range s.docs {
-		if set.has(kindCustom + middlewareKind(i)) {
-			for name, scopes := range s.docs[i].Security {
-				requirement[name] = slices.Clone(scopes)
-			}
-		}
-	}
-	if len(requirement) == 0 {
-		return nil
-	}
-	return requirement
-}
-
-// use records the schemes an operation that made it into the document refers to.
-func (s *securitySchemes) use(set middlewareSet) {
-	if set.has(kindJWT) || (set.has(kindKeyAuth) && s.keyAuthIsBearer()) {
-		s.bearer = true
-		if set.has(kindKeyAuth) && s.keyAuthIsBearer() {
-			s.jwtOnly = false
-		}
-	}
-	if set.has(kindKeyAuth) && !s.keyAuthIsBearer() {
-		s.apiKey = true
-	}
-	if set.has(kindBasicAuth) {
-		s.basic = true
-	}
-	for i := range s.docs {
-		if !set.has(kindCustom + middlewareKind(i)) {
-			continue
-		}
-		for name, scheme := range s.docs[i].SecuritySchemes {
-			if s.custom == nil {
-				s.custom = make(map[string]any)
-			}
-			if _, taken := s.custom[name]; !taken {
-				s.custom[name] = scheme
-			}
-		}
-	}
-}
-
-func (s *securitySchemes) declarations() map[string]any {
-	if s == nil {
-		return nil
-	}
-	schemes := make(map[string]any, 3+len(s.custom))
-	maps.Copy(schemes, s.custom)
-	if s.bearer {
-		bearer := map[string]any{schemaKeyType: "http", "scheme": "bearer"}
-		if s.jwtOnly {
-			bearer["bearerFormat"] = "JWT"
-		}
-		schemes[securitySchemeBearer] = bearer
-	}
-	if s.apiKey {
-		schemes[securitySchemeAPIKey] = map[string]any{schemaKeyType: "apiKey", "in": s.keyLookup.In, keyNameField: s.keyLookup.Name}
-	}
-	if s.basic {
-		schemes[securitySchemeBasic] = map[string]any{schemaKeyType: "http", "scheme": "basic"}
-	}
-	if len(schemes) == 0 {
-		return nil
-	}
-	return schemes
+	return set
 }
 
 func isSafeMethod(method string) bool {
@@ -638,9 +495,30 @@ func errorResponse(description string, cfg *Config, reg *schemaRegistry) respons
 	return resp
 }
 
-// applyErrorSchema gives a declared error response that documents no body the error media type and schema
-// of the config, as the responses the app's error handler writes have.
-func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, cfg *Config, reg *schemaRegistry) {
+// errorContent returns the content of an error response of the route, in the error format of the config. If the config
+// took that format from the app's error handler, there may be middleware in front of the route that writes its own
+// refusals, which that handler never sees. The media types of those refusals are added, and the app's format is left
+// out of a status that nothing else answers. declared is set for a status that the route declares, because its handlers
+// may answer it too.
+func (f *routeFacts) errorContent(status string, declared bool, cfg *Config, reg *schemaRegistry) map[string]map[string]any { //nolint:revive // flag-parameter: declared is a property of the response
+	content := errorResponse("", cfg, reg).Content
+	if !cfg.errorsOfApp {
+		return content
+	}
+	own, byApp := f.refusals(status)
+	if len(own) > 0 && !byApp && !declared {
+		content = make(map[string]map[string]any, len(own))
+	}
+	for _, mediaType := range own {
+		content[mediaType] = map[string]any{}
+	}
+	return content
+}
+
+// applyErrorSchema gives declared error responses without a documented body the error media type and schema of the
+// config, because that is what the app's error handler writes. If the config took them from that handler, a response
+// that was learned is left as it was sent.
+func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, facts *routeFacts, cfg *Config, reg *schemaRegistry) {
 	if cfg.ErrorSchema == nil || cfg.ErrorProduces == "" {
 		return
 	}
@@ -650,12 +528,11 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 			continue
 		}
 		resp := declared[code]
-		if resp.Schema != nil || resp.SchemaRef != "" || resp.Example != nil || len(resp.Examples) > 0 ||
-			len(resp.Content) > 0 || len(resp.MediaTypes) > 0 {
+		if describesBody(&resp, "") || len(resp.Content) > 0 || len(resp.MediaTypes) > 0 || (cfg.errorsOfApp && facts.answered[code] != nil) {
 			continue
 		}
 		merged := responses[code]
-		merged.Content = errorResponse("", cfg, reg).Content
+		merged.Content = facts.errorContent(code, true, cfg, reg)
 		responses[code] = merged
 	}
 }
@@ -663,11 +540,14 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 // applyMiddlewareResponses adds the responses and headers recognized middleware writes; declared responses only gain
 // missing headers. For a status, the route's own response wins, then one of Config.Middleware, then the built-in one.
 // The Config.Middleware entries in authReplaced leave out their 401 and 403, which the route's explicit security replaced.
-func applyMiddlewareResponses(responses map[string]response, method string, set, authReplaced middlewareSet, cfg *Config, reg *schemaRegistry) {
+func applyMiddlewareResponses(responses map[string]response, method string, facts *routeFacts, cfg *Config, reg *schemaRegistry) {
+	set, authReplaced := facts.chain, facts.authReplaced
+	reportsWindow := !cfg.DisableRateLimitHeaders && facts.anySetting(kindLimiter, func(info *handlerinfo.Info) bool { return !info.NoHeaders })
 	readsOnly := method == fiber.MethodGet || method == fiber.MethodHead
-	addError := func(status, description string) {
+	// refuse adds a status with which a middleware refuses requests.
+	refuse := func(status, description string) {
 		if _, ok := responses[status]; !ok {
-			responses[status] = errorResponse(description, cfg, reg)
+			responses[status] = response{Description: description, Content: facts.errorContent(status, false, cfg, reg)}
 		}
 	}
 	// Config.Middleware responses come before the built-in ones, so a status both document is the custom one.
@@ -694,20 +574,22 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 		}
 	}
 	if set.has(kindKeyAuth) || set.has(kindBasicAuth) || set.has(kindJWT) {
-		addError("401", "Unauthorized")
+		refuse("401", "Unauthorized")
 		resp := responses["401"]
 		addHeader(&resp, fiber.HeaderWWWAuthenticate, headerObject("The authentication challenge", schemaTypeString))
 		responses["401"] = resp
 	}
-	if set.has(kindCSRF) && !isSafeMethod(method) {
-		addError("403", "Forbidden")
+	// A csrf middleware that checks the origin instead of a token also refuses a QUERY.
+	checksOrigin := !readsOnly && method != fiber.MethodOptions
+	if facts.anySetting(kindCSRF, func(info *handlerinfo.Info) bool { return !isSafeMethod(method) || (info.NoToken && checksOrigin) }) {
+		refuse("403", "Forbidden")
 	}
 	if set.has(kindIPFilter) {
-		addError("403", "Forbidden")
+		refuse("403", "Forbidden")
 	}
 	if set.has(kindLimiter) {
-		addError("429", "Too Many Requests")
-		if !cfg.DisableRateLimitHeaders {
+		refuse("429", "Too Many Requests")
+		if reportsWindow {
 			resp := responses["429"]
 			addHeader(&resp, fiber.HeaderRetryAfter, headerObject("Seconds until the limit resets", schemaTypeInteger))
 			responses["429"] = resp
@@ -719,23 +601,30 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 		}
 	}
 	if set.has(kindTimeout) {
-		addError("503", "Service Unavailable")
+		refuse("503", "Service Unavailable")
 	}
 	if set.has(kindRecover) {
-		addError("500", "Internal Server Error")
+		refuse("500", "Internal Server Error")
 	}
+	replays := !isSafeMethod(method)
+	needsKey := replays && facts.anySetting(kindIdempotency, func(info *handlerinfo.Info) bool { return info.RequireKey })
+	if needsKey || set.has(kindPaginate) { // paginate refuses a malformed cursor whatever its settings are
+		refuse("400", "Bad Request")
+	}
+	retired := facts.retirement()
+	pageLinks := facts.anySetting(kindPaginate, func(info *handlerinfo.Info) bool { return info.Links })
 	// An early-data request is let through only for a safe method, and answered with 425 Too Early otherwise.
 	if set.has(kindEarlyData) && !isSafeMethod(method) {
-		addError("425", "Too Early")
+		refuse("425", "Too Early")
 	}
 
 	for status, resp := range responses {
-		if set.has(kindRequestID) {
-			addHeader(&resp, cfg.RequestIDHeader, headerObject("The request identifier", schemaTypeString))
+		for _, name := range facts.headerNames(kindRequestID, cfg.RequestIDHeader, fiber.HeaderXRequestID) {
+			addHeader(&resp, name, headerObject("The request identifier", schemaTypeString))
 		}
 		success := len(status) == 3 && status[0] == '2'
 		// The limiter reports its window only on the responses it lets through.
-		if set.has(kindLimiter) && !cfg.DisableRateLimitHeaders && success {
+		if reportsWindow && success {
 			addHeader(&resp, cfg.RateLimitHeaders.Limit, headerObject("Requests allowed per window", schemaTypeInteger))
 			addHeader(&resp, cfg.RateLimitHeaders.Remaining, headerObject("Requests left in the window", schemaTypeInteger))
 			addHeader(&resp, cfg.RateLimitHeaders.Reset, headerObject("Seconds until the window resets", schemaTypeInteger))
@@ -743,11 +632,28 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 		if set.has(kindETag) && (status == "200" || (status == "304" && readsOnly)) {
 			addHeader(&resp, fiber.HeaderETag, headerObject("The entity tag of the response", schemaTypeString))
 		}
-		if set.has(kindSession) {
-			addHeader(&resp, sessionResponseHeader(cfg), headerObject("The session ID, set when the session is created or changed", schemaTypeString))
+		for _, name := range sessionHeaders(cfg, facts) {
+			addHeader(&resp, name, headerObject("The session ID, set when the session is created or changed", schemaTypeString))
 		}
-		if set.has(kindResponseTime) {
-			addHeader(&resp, cfg.ResponseTimeHeader, headerObject("How long the request took to handle", schemaTypeString))
+		for _, info := range facts.settings(kindIdempotency) {
+			if info.ReplayHeader != "" && replays && success {
+				addHeader(&resp, info.ReplayHeader, headerObject("Set to true if the response is a replay for a key that was sent before", schemaTypeString))
+			}
+		}
+		if !retired.Deprecation.IsZero() {
+			addHeader(&resp, fiber.HeaderDeprecation, headerObject("When the operation was or will be deprecated (RFC 9745)", schemaTypeString))
+		}
+		if !retired.Sunset.IsZero() {
+			addHeader(&resp, fiber.HeaderSunset, headerObject("When the operation is expected to stop answering (RFC 8594)", schemaTypeString))
+		}
+		if retired.Links {
+			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the policy under which the operation is retired", schemaTypeString))
+		}
+		if pageLinks && success {
+			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the other pages (RFC 8288)", schemaTypeString))
+		}
+		for _, name := range facts.headerNames(kindResponseTime, cfg.ResponseTimeHeader, fiber.HeaderXResponseTime) {
+			addHeader(&resp, name, headerObject("How long the request took to handle", schemaTypeString))
 		}
 		if set.has(kindCORS) {
 			addHeader(&resp, fiber.HeaderAccessControlAllowOrigin, headerObject("The origin the CORS policy allows, set when the request names one", schemaTypeString))
@@ -763,8 +669,10 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 			}
 		}
 		// The cache reports its status on every response the handler produced, but not on earlier middleware's.
-		if set.has(kindCache) && status != "401" && status != "403" && status != "429" {
-			addHeader(&resp, cfg.CacheHeader, headerObject("Whether the response was served from cache", schemaTypeString))
+		if status != "401" && status != "403" && status != "429" {
+			for _, name := range facts.headerNames(kindCache, cfg.CacheHeader, headerCacheStatus) {
+				addHeader(&resp, name, headerObject("Whether the response was served from cache", schemaTypeString))
+			}
 		}
 		responses[status] = resp
 	}
@@ -780,36 +688,9 @@ func headerValue(header any) map[string]any {
 	return headerObject(description, schemaTypeString)
 }
 
-// sessionLookup is where the session middleware keeps the session ID: a "session_id" cookie unless configured.
-func sessionLookup(cfg *Config) APIKeyLookup {
-	if cfg.SessionLookup != nil {
-		return *cfg.SessionLookup
-	}
-	return APIKeyLookup{In: locCookie, Name: "session_id"}
-}
-
-// sessionResponseHeader is the response header that carries the session ID: Set-Cookie for a cookie.
-func sessionResponseHeader(cfg *Config) string {
-	if lookup := sessionLookup(cfg); lookup.In == locHeader {
-		return lookup.Name
-	}
-	return fiber.HeaderSetCookie
-}
-
-func sessionParameter(cfg *Config) RouteParameter {
-	lookup := sessionLookup(cfg)
-	return RouteParameter{
-		Name:        lookup.Name,
-		In:          ParamLocation(lookup.In),
-		Description: "The session ID, issued by an earlier response",
-		Schema:      map[string]any{schemaKeyType: schemaTypeString},
-	}
-}
-
 // healthResponses are the responses of a route whose handler is the healthcheck middleware: 200 when the probe
 // passes and 503 when it fails, written in the configured format.
-func healthResponses(cfg *Config) map[string]response {
-	mediaType := cfg.HealthcheckProduces
+func healthResponses(mediaType string) map[string]response {
 	schema := map[string]any{schemaKeyType: schemaTypeString}
 	if !strings.HasPrefix(mediaType, "text/") {
 		schema = map[string]any{
@@ -824,24 +705,5 @@ func healthResponses(cfg *Config) map[string]response {
 	return map[string]response{
 		"200": {Description: "OK", Content: content()},
 		"503": {Description: "Service Unavailable", Content: content()},
-	}
-}
-
-func idempotencyParameter(header string) RouteParameter {
-	return RouteParameter{
-		Name:        header,
-		In:          ParamInHeader,
-		Description: "A key that makes a retried request replay the first response instead of running again",
-		Schema:      map[string]any{schemaKeyType: schemaTypeString},
-	}
-}
-
-func csrfParameter(header string) RouteParameter {
-	return RouteParameter{
-		Name:        header,
-		In:          ParamInHeader,
-		Required:    true,
-		Description: "The CSRF token issued to the client",
-		Schema:      map[string]any{schemaKeyType: schemaTypeString},
 	}
 }
